@@ -49,3 +49,37 @@ set_target_properties(wlua PROPERTIES
     OUTPUT_NAME "wlua"
     PREFIX "lib"
 )
+
+# Metrics / hook-logic tests (no gdb attach, no external process injection)
+option(WLUA_BUILD_TESTS "Build wLua metrics tests" ON)
+if(WLUA_BUILD_TESTS)
+    add_executable(wlua_metrics_test
+        tests/metrics_test.cpp
+        main.cpp
+        ${LUA_SRCS}
+    )
+    target_include_directories(wlua_metrics_test
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/lua
+    )
+    target_compile_definitions(wlua_metrics_test
+        PRIVATE
+            LUA_USE_LINUX
+            NDEBUG
+    )
+    target_compile_options(wlua_metrics_test
+        PRIVATE
+            -Wall
+            -Wextra
+            -O2
+            -fPIC
+    )
+    target_link_libraries(wlua_metrics_test
+        PRIVATE
+            ${CMAKE_DL_LIBS}
+            m
+    )
+    enable_testing()
+    add_test(NAME wlua_metrics_test COMMAND wlua_metrics_test)
+endif()

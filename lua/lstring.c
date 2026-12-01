@@ -190,11 +190,11 @@ static TString *internshrstr (lua_State *L, const char *str, size_t l) {
       /* found! */
       if (isdead(g, ts))  /* dead (but not collected yet)? */
         changewhite(ts);  /* resurrect it */
-        // [wLua]
-        if (g_config_string != 0) {
-            g_config_string_alloc_short_reuse++;
-            g_config_string_alloc_short_reuse_size += l;
-        }
+      /* [wLua] Count every short-string reuse (found existing entry). */
+      if (g_config_string != 0) {
+        g_config_string_alloc_short_reuse++;
+        g_config_string_alloc_short_reuse_size += l;
+      }
       return ts;
     }
   }

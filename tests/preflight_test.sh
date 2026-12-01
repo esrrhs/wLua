@@ -302,7 +302,21 @@ mode="${WLUA_MOCK_HOOKSO_MODE:-ok}"
 cmd="${1-}"
 case "$mode" in
     ok)
-        echo "hookso mock: $*"
+        case "$cmd" in
+            dlopen)
+                echo "140000001"
+                ;;
+            replacep)
+                # handle  patch_addr  old_value
+                echo "140000001	4200000	99"
+                ;;
+            setfuncp|dlclose|call)
+                echo "0"
+                ;;
+            *)
+                echo "hookso mock: $*"
+                ;;
+        esac
         exit 0
         ;;
     ptrace)
@@ -414,7 +428,7 @@ expect_rc_contains "invalid pid negative" 1 "invalid PID" bash -c "source '$PREF
 # -1 would be parsed as option if passed via start.sh
 expect_rc_contains "unknown option" 1 "unknown option" "$START" --force 1234
 expect_rc_contains "extra args" 1 "unexpected argument" "$START" 1234 extra
-expect_rc_contains "dry-run without pid" 1 "requires a PID" "$START" --dry-run
+expect_rc_contains "dry-run without pid" 1 "missing PID" "$START" --dry-run
 
 # ---------- process existence / permission ----------
 setup_fixture proc-missing
@@ -823,6 +837,88 @@ export WLUA_MOCK_HOOKSO_MODE=ok
 expect_rc_contains "inject when process already gone is exit 2" 2 "does not exist" bash -c "
     source '$PREFLIGHT'
     wlua_inject 1234 '$WLUA_LIB_SO' '$FX_DIR/bin/hookso'
+"
+
+
+# ---------- config CLI / unload mocks ----------
+setup_fixture cli-help-config
+expect_rc_contains "help mentions --interval" 0 "--interval" "$START" --help
+expect_rc_contains "help mentions --unload" 0 "--unload" "$START" --help
+expect_rc_contains "help mentions --json" 0 "--json" "$START" --help
+
+expect_rc_contains "bad interval rejected" 1 "invalid --interval" "$START" --interval abc 1234
+expect_rc_contains "bad getset rejected" 1 "invalid --getset" "$START" --getset 2 1234
+expect_rc_contains "dry-run with unload rejected" 1 "cannot combine" "$START" --dry-run --unload 1234
+
+setup_fixture dry-run-json-log
+expect_rc_contains "dry-run with --json and --log" 0 "Dry-run: preflight passed" \
+    "$START" --dry-run --json --log "$FX_DIR/out.log" --interval 5 1234
+expect_contains "dry-run prints absolute log" "$FX_DIR/out.log"
+
+setup_fixture inject-with-config
+write_mock_hookso "$FX_DIR/bin/hookso"
+export WLUA_HOOKSO="$FX_DIR/bin/hookso"
+export WLUA_MOCK_HOOKSO_MODE=ok
+export WLUA_MOCK_GDB_MODE=ok
+export WLUA_OPT_STATE_DIR="$FX_DIR/state"
+mkdir -p "$FX_DIR/state"
+INJ_WD="$FX_DIR/injwd2"
+mkdir -p "$INJ_WD"
+expect_rc_contains "mocked inject with config writes state" 0 "Attach state saved" bash -c "
+    cd '$INJ_WD'
+    source '$PREFLIGHT'
+    WLUA_OPT_STATE_DIR='$FX_DIR/state'
+    WLUA_OPT_LOG='$FX_DIR/state/out.log'
+    WLUA_OPT_JSON=1
+    WLUA_OPT_INTERVAL=5
+    wlua_inject 1234 '$WLUA_LIB_SO' '$FX_DIR/bin/hookso'
+"
+STATE_FILE="$FX_DIR/state/wlua_attach_1234.state"
+if [[ -f "$STATE_FILE" ]] && grep -q 'replace=luaH_get:' "$STATE_FILE"; then
+    echo "PASS  attach state file contains replace tokens"
+    PASS=$((PASS + 1))
+else
+    echo "FAIL  attach state file missing replace tokens"
+    echo "      state: $(cat "$STATE_FILE" 2>/dev/null || echo missing)"
+    FAIL=$((FAIL + 1))
+fi
+
+setup_fixture unload-ok
+write_mock_hookso "$FX_DIR/bin/hookso"
+export WLUA_HOOKSO="$FX_DIR/bin/hookso"
+export WLUA_MOCK_HOOKSO_MODE=ok
+export WLUA_MOCK_GDB_MODE=ok
+mkdir -p "$FX_DIR/state"
+cat > "$FX_DIR/state/wlua_attach_1234.state" << EOF
+pid=1234
+so=$FX_DIR/images/libwlua.so
+hookso=$FX_DIR/bin/hookso
+log=$FX_DIR/state/out.log
+dlopen_handle=140000001
+dlopen_count=2
+replace=luaH_get:4200000:99
+replace=luaH_set:4200100:98
+EOF
+expect_rc_contains "mocked unload restores hooks" 0 "Unload finished" bash -c "
+    source '$PREFLIGHT'
+    WLUA_OPT_STATE_DIR='$FX_DIR/state'
+    wlua_unload 1234 '$FX_DIR/images'
+"
+if [[ ! -f "$FX_DIR/state/wlua_attach_1234.state" ]]; then
+    echo "PASS  unload removed state file"
+    PASS=$((PASS + 1))
+else
+    echo "FAIL  unload left state file"
+    FAIL=$((FAIL + 1))
+fi
+
+setup_fixture unload-missing-state
+export WLUA_OPT_STATE_DIR="$FX_DIR/state"
+mkdir -p "$FX_DIR/state"
+expect_rc_contains "unload without state fails" 12 "attach state file not found" bash -c "
+    source '$PREFLIGHT'
+    WLUA_OPT_STATE_DIR='$FX_DIR/state'
+    wlua_unload 1234 '$FX_DIR/images'
 "
 
 # ---------- yama sysctl untouched ----------

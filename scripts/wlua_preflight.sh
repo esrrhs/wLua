@@ -95,16 +95,32 @@ wlua_proc_path() {
 
 wlua_print_usage() {
     cat <<EOF
-Usage: ${WLUA_APP_NAME:-start.sh} [--dry-run|--check] <PID>
+Usage: ${WLUA_APP_NAME:-start.sh} [options] <PID>
+       ${WLUA_APP_NAME:-start.sh} --unload|--stop <PID>
+       ${WLUA_APP_NAME:-start.sh} --dry-run|--check [options] <PID>
        ${WLUA_APP_NAME:-start.sh} --help
 
 Attach wLua to a running Linux x86_64 process that embeds PUC-Rio Lua 5.3.
 
-  --dry-run, --check   Run compatibility and startup diagnostics only; do not inject.
+Modes:
+  --dry-run, --check   Compatibility diagnostics only; do not inject.
+  --unload, --stop     Restore hooks from the attach state file and unload libwlua.so.
   --help, -h           Show this help.
 
+Monitoring options (attach mode; defaults match prior behavior):
+  --interval <sec>     Stats flush interval (default: 60; 0 = flush on every check).
+  --log <path>         Result log path (default: \$PWD/wlua_result.log, stored absolute).
+  --json               Write JSON lines instead of text (default: text).
+  --map-check <0|1>    Table hash-collision checks (default: 1).
+  --map-check-min <n>  Min hash nodes before collision scan (default: 128).
+  --map-check-scale <n> Collision alert threshold percent (default: 20).
+  --getset <0|1>       Table get/set counters (default: 1).
+  --gc <0|1>           GC counters (default: 1).
+  --string <0|1>       String alloc counters (default: 1).
+  --state-dir <dir>    Where to store attach restore state (default: /tmp).
+
 Exit codes:
-  0  success (dry-run: preflight passed; otherwise hooks installed)
+  0  success (dry-run: preflight passed; attach: hooks installed; unload: restored)
   1  usage or argument error
   2  process does not exist or has exited
   3  process records are not accessible
@@ -116,20 +132,39 @@ Exit codes:
   9  required Lua symbols were not found
   10 ptrace or attach permission is restricted
   11 symbol address resolution failed
-  12 injection or hook installation failed
+  12 injection, config, or unload failed
 
-wLua will not change kernel.yama.ptrace_scope, elevate privileges, or build
-missing artifacts. A detected Lua 5.3 version string is not proof of ABI
-compatibility. See docs/COMPATIBILITY.md.
+Notes:
+  - Disabled metric switches keep a low-overhead path inside instrumented Lua.
+  - get/set counters only see calls that reach luaH_get/luaH_set (VM fast paths
+    such as luaH_getint/luaH_setint are not hooked and are under-counted).
+  - Unload restores replacep patches via hookso setfuncp, calls wlua_prepare_unload,
+    then dlclose. Remaining references, other injectors, or a busy target can still
+    prevent a fully clean unload; see docs/COMPATIBILITY.md.
+  - wLua will not change kernel.yama.ptrace_scope, elevate privileges, or build
+    missing artifacts. A Lua 5.3 version string is not ABI proof.
 EOF
 }
 
-# Parse argv. Sets WLUA_ARG_PID, WLUA_DRY_RUN (0/1). Returns usage code on error.
+# Parse argv. Sets WLUA_ARG_PID, WLUA_DRY_RUN, WLUA_UNLOAD, and config fields.
 wlua_parse_args() {
     WLUA_ARG_PID=""
     if [[ "${WLUA_DRY_RUN-}" != "1" ]]; then
         WLUA_DRY_RUN=0
     fi
+    WLUA_UNLOAD=0
+
+    # Defaults (compatible with previous releases).
+    WLUA_OPT_INTERVAL="${WLUA_OPT_INTERVAL:-60}"
+    WLUA_OPT_LOG="${WLUA_OPT_LOG-}"
+    WLUA_OPT_JSON="${WLUA_OPT_JSON:-0}"
+    WLUA_OPT_MAP_CHECK="${WLUA_OPT_MAP_CHECK:-1}"
+    WLUA_OPT_MAP_CHECK_MIN="${WLUA_OPT_MAP_CHECK_MIN:-128}"
+    WLUA_OPT_MAP_CHECK_SCALE="${WLUA_OPT_MAP_CHECK_SCALE:-20}"
+    WLUA_OPT_GETSET="${WLUA_OPT_GETSET:-1}"
+    WLUA_OPT_GC="${WLUA_OPT_GC:-1}"
+    WLUA_OPT_STRING="${WLUA_OPT_STRING:-1}"
+    WLUA_OPT_STATE_DIR="${WLUA_OPT_STATE_DIR:-/tmp}"
 
     if [[ $# -lt 1 ]]; then
         wlua_err "missing PID."
@@ -137,48 +172,126 @@ wlua_parse_args() {
         return "$WLUA_EX_USAGE"
     fi
 
-    case "$1" in
-        -h|--help)
-            wlua_print_usage
-            return 99
-            ;;
-        --dry-run|--check)
-            WLUA_DRY_RUN=1
-            if [[ $# -lt 2 ]]; then
-                wlua_err "--dry-run requires a PID."
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help)
+                wlua_print_usage
+                return 99
+                ;;
+            --dry-run|--check)
+                WLUA_DRY_RUN=1
+                shift
+                ;;
+            --unload|--stop)
+                WLUA_UNLOAD=1
+                shift
+                ;;
+            --interval)
+                [[ $# -ge 2 ]] || { wlua_err "--interval requires a value."; return "$WLUA_EX_USAGE"; }
+                WLUA_OPT_INTERVAL="$2"
+                shift 2
+                ;;
+            --log)
+                [[ $# -ge 2 ]] || { wlua_err "--log requires a path."; return "$WLUA_EX_USAGE"; }
+                WLUA_OPT_LOG="$2"
+                shift 2
+                ;;
+            --json)
+                WLUA_OPT_JSON=1
+                shift
+                ;;
+            --map-check)
+                [[ $# -ge 2 ]] || { wlua_err "--map-check requires 0 or 1."; return "$WLUA_EX_USAGE"; }
+                WLUA_OPT_MAP_CHECK="$2"
+                shift 2
+                ;;
+            --map-check-min)
+                [[ $# -ge 2 ]] || { wlua_err "--map-check-min requires a number."; return "$WLUA_EX_USAGE"; }
+                WLUA_OPT_MAP_CHECK_MIN="$2"
+                shift 2
+                ;;
+            --map-check-scale)
+                [[ $# -ge 2 ]] || { wlua_err "--map-check-scale requires a number."; return "$WLUA_EX_USAGE"; }
+                WLUA_OPT_MAP_CHECK_SCALE="$2"
+                shift 2
+                ;;
+            --getset)
+                [[ $# -ge 2 ]] || { wlua_err "--getset requires 0 or 1."; return "$WLUA_EX_USAGE"; }
+                WLUA_OPT_GETSET="$2"
+                shift 2
+                ;;
+            --gc)
+                [[ $# -ge 2 ]] || { wlua_err "--gc requires 0 or 1."; return "$WLUA_EX_USAGE"; }
+                WLUA_OPT_GC="$2"
+                shift 2
+                ;;
+            --string)
+                [[ $# -ge 2 ]] || { wlua_err "--string requires 0 or 1."; return "$WLUA_EX_USAGE"; }
+                WLUA_OPT_STRING="$2"
+                shift 2
+                ;;
+            --state-dir)
+                [[ $# -ge 2 ]] || { wlua_err "--state-dir requires a path."; return "$WLUA_EX_USAGE"; }
+                WLUA_OPT_STATE_DIR="$2"
+                shift 2
+                ;;
+            --)
+                shift
+                break
+                ;;
+            -*)
+                wlua_err "unknown option: $1"
                 wlua_print_usage >&2
                 return "$WLUA_EX_USAGE"
-            fi
-            if [[ $# -gt 2 ]]; then
-                wlua_err "unexpected argument: $3"
-                wlua_print_usage >&2
-                return "$WLUA_EX_USAGE"
-            fi
-            WLUA_ARG_PID="$2"
-            ;;
-        --)
-            shift
-            if [[ $# -ne 1 ]]; then
-                wlua_err "expected a single PID."
-                wlua_print_usage >&2
-                return "$WLUA_EX_USAGE"
-            fi
-            WLUA_ARG_PID="$1"
-            ;;
-        -*)
-            wlua_err "unknown option: $1"
-            wlua_print_usage >&2
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+
+    if [[ $# -ne 1 ]]; then
+        if [[ $# -eq 0 ]]; then
+            wlua_err "missing PID."
+        else
+            wlua_err "unexpected argument: $2"
+        fi
+        wlua_print_usage >&2
+        return "$WLUA_EX_USAGE"
+    fi
+    WLUA_ARG_PID="$1"
+
+    if [[ "$WLUA_DRY_RUN" == "1" && "$WLUA_UNLOAD" == "1" ]]; then
+        wlua_err "cannot combine --dry-run with --unload."
+        return "$WLUA_EX_USAGE"
+    fi
+
+    if [[ ! "$WLUA_OPT_INTERVAL" =~ ^[0-9]+$ ]]; then
+        wlua_err "invalid --interval '$WLUA_OPT_INTERVAL' (need a non-negative integer)."
+        return "$WLUA_EX_USAGE"
+    fi
+    for pair in \
+        "map-check:$WLUA_OPT_MAP_CHECK" \
+        "getset:$WLUA_OPT_GETSET" \
+        "gc:$WLUA_OPT_GC" \
+        "string:$WLUA_OPT_STRING"; do
+        local name="${pair%%:*}"
+        local val="${pair#*:}"
+        if [[ "$val" != "0" && "$val" != "1" ]]; then
+            wlua_err "invalid --${name} '$val' (need 0 or 1)."
             return "$WLUA_EX_USAGE"
-            ;;
-        *)
-            if [[ $# -ne 1 ]]; then
-                wlua_err "unexpected argument: $2"
-                wlua_print_usage >&2
-                return "$WLUA_EX_USAGE"
-            fi
-            WLUA_ARG_PID="$1"
-            ;;
-    esac
+        fi
+    done
+    for pair in \
+        "map-check-min:$WLUA_OPT_MAP_CHECK_MIN" \
+        "map-check-scale:$WLUA_OPT_MAP_CHECK_SCALE"; do
+        local name="${pair%%:*}"
+        local val="${pair#*:}"
+        if [[ ! "$val" =~ ^[0-9]+$ ]]; then
+            wlua_err "invalid --${name} '$val' (need a non-negative integer)."
+            return "$WLUA_EX_USAGE"
+        fi
+    done
     return 0
 }
 
@@ -1161,6 +1274,83 @@ wlua_run_hookso() {
     return 0
 }
 
+wlua_state_file() {
+    local pid="$1"
+    printf '%s/wlua_attach_%s.state\n' "${WLUA_OPT_STATE_DIR:-/tmp}" "$pid"
+}
+
+wlua_abs_path() {
+    local p="$1"
+    if [[ "$p" = /* ]]; then
+        printf '%s\n' "$p"
+        return 0
+    fi
+    local dir base
+    dir="$(cd "$(dirname -- "$p")" 2>/dev/null && pwd)" || dir="$(pwd)"
+    base="$(basename -- "$p")"
+    printf '%s/%s\n' "$dir" "$base"
+}
+
+wlua_default_log_path() {
+    if [[ -n "${WLUA_OPT_LOG-}" ]]; then
+        wlua_abs_path "$WLUA_OPT_LOG"
+    else
+        wlua_abs_path "$(pwd)/wlua_result.log"
+    fi
+}
+
+wlua_hookso_call_config() {
+    local hookso="$1"
+    local pid="$2"
+    local so_name="$3"
+    local func="$4"
+    local arg="$5"
+    local rc=0
+    wlua_run_hookso "$hookso" call "$pid" "$so_name" "$func" "$arg" || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        wlua_report_inject_failure "$pid" "hookso call $func" "${WLUA_LAST_HOOKSO_OUT-}"
+        return "$?"
+    fi
+    return 0
+}
+
+wlua_apply_config() {
+    local hookso="$1"
+    local pid="$2"
+    local so_name="$3"
+    local log_path="$4"
+
+    wlua_hookso_call_config "$hookso" "$pid" "$so_name" config_msg_file_name "s=${log_path}" || return "$?"
+    wlua_hookso_call_config "$hookso" "$pid" "$so_name" config_inter_time "i=${WLUA_OPT_INTERVAL}" || return "$?"
+    wlua_hookso_call_config "$hookso" "$pid" "$so_name" config_map_check "i=${WLUA_OPT_MAP_CHECK}" || return "$?"
+    wlua_hookso_call_config "$hookso" "$pid" "$so_name" config_map_check_min_size "i=${WLUA_OPT_MAP_CHECK_MIN}" || return "$?"
+    wlua_hookso_call_config "$hookso" "$pid" "$so_name" config_map_check_scale "i=${WLUA_OPT_MAP_CHECK_SCALE}" || return "$?"
+    wlua_hookso_call_config "$hookso" "$pid" "$so_name" config_map_getset "i=${WLUA_OPT_GETSET}" || return "$?"
+    wlua_hookso_call_config "$hookso" "$pid" "$so_name" config_gc "i=${WLUA_OPT_GC}" || return "$?"
+    wlua_hookso_call_config "$hookso" "$pid" "$so_name" config_string "i=${WLUA_OPT_STRING}" || return "$?"
+    wlua_hookso_call_config "$hookso" "$pid" "$so_name" config_output_json "i=${WLUA_OPT_JSON}" || return "$?"
+    return 0
+}
+
+# Parse "handle addr old" from replacep stdout (last non-empty line with 3 integers).
+wlua_parse_replacep_line() {
+    local out="$1"
+    local line
+    line="$(printf '%s\n' "$out" | awk 'NF>=3 {line=$0} END{print line}')"
+    if [[ -z "$line" ]]; then
+        return 1
+    fi
+    # shellcheck disable=SC2086
+    set -- $line
+    if [[ $# -lt 3 ]]; then
+        return 1
+    fi
+    WLUA_REPLACE_HANDLE="$1"
+    WLUA_REPLACE_ADDR="$2"
+    WLUA_REPLACE_OLD="$3"
+    return 0
+}
+
 # Injection path. Never called by --dry-run. Tests may invoke with mocked tools.
 wlua_inject() {
     local pid="$1"
@@ -1169,7 +1359,14 @@ wlua_inject() {
 
     wlua_check_process "$pid" || return "$?"
 
-    rm -f wlua_result.log wlua_check.log
+    local log_path
+    log_path="$(wlua_default_log_path)"
+    mkdir -p "$(dirname -- "$log_path")" 2>/dev/null || true
+    # Do not delete an existing user log unless it is the legacy CWD default name
+    # in the current directory; always append after config.
+    if [[ "$(basename -- "$log_path")" == "wlua_result.log" && "$log_path" == "$(pwd)/wlua_result.log" ]]; then
+        rm -f wlua_check.log
+    fi
 
     wlua_note "==> Injecting ${so_path} into PID ${pid}..."
     local rc=0
@@ -1178,7 +1375,9 @@ wlua_inject() {
         wlua_report_inject_failure "$pid" "hookso dlopen (library injection)" "${WLUA_LAST_HOOKSO_OUT-}"
         return "$?"
     fi
-    wlua_note "==> Injected libwlua.so successfully."
+    local dlopen_handle
+    dlopen_handle="$(printf '%s\n' "${WLUA_LAST_HOOKSO_OUT-}" | awk 'NF{line=$1} END{print line}')"
+    wlua_note "==> Injected libwlua.so successfully (handle=${dlopen_handle:-unknown})."
 
     local nil_addr
     rc=0
@@ -1210,7 +1409,22 @@ wlua_inject() {
         return "$?"
     fi
 
+    wlua_note "==> Applying monitoring config (log=${log_path})..."
+    wlua_apply_config "$hookso" "$pid" "libwlua.so" "$log_path" || return "$?"
+
+    local state_file
+    state_file="$(wlua_state_file "$pid")"
+    {
+        echo "pid=${pid}"
+        echo "so=${so_path}"
+        echo "hookso=${hookso}"
+        echo "log=${log_path}"
+        echo "dlopen_handle=${dlopen_handle}"
+        echo "dlopen_count=1"
+    } > "$state_file"
+
     local f addr
+    local replace_dlopens=0
     for f in "${WLUA_HOOK_FUNCS[@]}"; do
         wlua_check_process "$pid" || return "$?"
         rc=0
@@ -1238,10 +1452,111 @@ wlua_inject() {
             wlua_report_inject_failure "$pid" "hookso replacep $f" "${WLUA_LAST_HOOKSO_OUT-}"
             return "$?"
         fi
+        # replacep itself dlopens the .so again (refcount +1).
+        replace_dlopens=$((replace_dlopens + 1))
+        if wlua_parse_replacep_line "${WLUA_LAST_HOOKSO_OUT-}"; then
+            echo "replace=${f}:${WLUA_REPLACE_ADDR}:${WLUA_REPLACE_OLD}" >> "$state_file"
+            if [[ -n "${WLUA_REPLACE_HANDLE-}" ]]; then
+                # Keep latest handle; typically identical across replacep calls.
+                echo "dlopen_handle=${WLUA_REPLACE_HANDLE}" >> "$state_file"
+            fi
+        else
+            wlua_err "replacep for $f succeeded but restore tokens were not parsed."
+            wlua_hint "Output: ${WLUA_LAST_HOOKSO_OUT-}"
+            wlua_hint "Unload may be incomplete without address/old-value pairs."
+            return "$WLUA_EX_INJECT"
+        fi
     done
+    echo "dlopen_count=$((1 + replace_dlopens))" >> "$state_file"
 
     wlua_note "==> All hooks installed successfully for PID ${pid}."
-    wlua_note "==> Results will be written to wlua_result.log"
+    wlua_note "==> Results will be written to ${log_path}"
+    wlua_note "==> Attach state saved to ${state_file} (needed for --unload)."
+    wlua_hint "Note: get/set counters under-count VM fast paths (luaH_getint/setint, etc.)."
+    return 0
+}
+
+wlua_unload() {
+    local pid="$1"
+    local script_dir="$2"
+
+    wlua_validate_pid "$pid" || return "$?"
+    wlua_check_platform || return "$?"
+    wlua_check_process "$pid" || return "$?"
+
+    local state_file
+    state_file="$(wlua_state_file "$pid")"
+    if [[ ! -r "$state_file" ]]; then
+        wlua_err "attach state file not found: $state_file"
+        wlua_hint "Run attach first from this host, or pass --state-dir where the state was written."
+        wlua_hint "Without replacep restore tokens, safe unload cannot be proven."
+        return "$WLUA_EX_INJECT"
+    fi
+
+    local hookso so_path dlopen_handle dlopen_count log_path
+    hookso="$(awk -F= '$1=="hookso"{print $2; exit}' "$state_file")"
+    so_path="$(awk -F= '$1=="so"{print $2; exit}' "$state_file")"
+    dlopen_handle="$(awk -F= '$1=="dlopen_handle"{v=$2} END{print v}' "$state_file")"
+    dlopen_count="$(awk -F= '$1=="dlopen_count"{v=$2} END{print v}' "$state_file")"
+    log_path="$(awk -F= '$1=="log"{print $2; exit}' "$state_file")"
+
+    if [[ -z "$hookso" ]]; then
+        hookso="$(wlua_find_hookso "$script_dir")" || return "$?"
+    fi
+    if [[ ! -x "$hookso" ]] && ! wlua_cmd_exists "$hookso"; then
+        wlua_err "hookso from state file is not usable: $hookso"
+        return "$WLUA_EX_NO_HOOKSO"
+    fi
+    wlua_check_gdb || return "$?"
+    wlua_check_ptrace "$pid" || return "$?"
+
+    wlua_note "==> Preparing unload for PID ${pid} (stop logging / disable counters)..."
+    local rc=0
+    wlua_run_hookso "$hookso" call "$pid" libwlua.so wlua_prepare_unload || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        wlua_note "Warning: wlua_prepare_unload failed; continuing with restore attempts."
+        wlua_hint "Tool output: ${WLUA_LAST_HOOKSO_OUT-}"
+    fi
+
+    local line func addr old
+    while IFS= read -r line; do
+        [[ "$line" == replace=* ]] || continue
+        local payload="${line#replace=}"
+        func="${payload%%:*}"
+        local rest="${payload#*:}"
+        addr="${rest%%:*}"
+        old="${rest#*:}"
+        wlua_note "Restoring $func via setfuncp addr=${addr} old=${old}"
+        rc=0
+        wlua_run_hookso "$hookso" setfuncp "$pid" "$addr" "$old" || rc=$?
+        if [[ $rc -ne 0 ]]; then
+            wlua_report_inject_failure "$pid" "hookso setfuncp $func" "${WLUA_LAST_HOOKSO_OUT-}"
+            return "$?"
+        fi
+    done < "$state_file"
+
+    if [[ -n "$dlopen_handle" ]]; then
+        local n="${dlopen_count:-1}"
+        local i
+        for ((i = 0; i < n; i++)); do
+            wlua_note "==> dlclose handle=${dlopen_handle} ($((i + 1))/${n})"
+            rc=0
+            wlua_run_hookso "$hookso" dlclose "$pid" "$dlopen_handle" || rc=$?
+            if [[ $rc -ne 0 ]]; then
+                wlua_report_inject_failure "$pid" "hookso dlclose" "${WLUA_LAST_HOOKSO_OUT-}"
+                return "$?"
+            fi
+        done
+    else
+        wlua_note "Warning: no dlopen handle in state file; skipped dlclose."
+        wlua_hint "Hooks were restored if setfuncp succeeded, but libwlua.so may remain mapped."
+    fi
+
+    rm -f "$state_file"
+    wlua_note "==> Unload finished for PID ${pid}."
+    [[ -n "$log_path" ]] && wlua_note "==> Log file (left in place): ${log_path}"
+    wlua_hint "Limits: unload cannot prove no other thread is inside a hooked frame;"
+    wlua_hint "far-jmp trampoline pages from hookso may remain; a failed dlclose leaves the .so mapped."
     return 0
 }
 
@@ -1259,12 +1574,19 @@ wlua_main() {
     fi
 
     local pid="$WLUA_ARG_PID"
+
+    if [[ "${WLUA_UNLOAD}" == "1" ]]; then
+        wlua_unload "$pid" "$script_dir" || return "$?"
+        return 0
+    fi
+
     wlua_preflight "$pid" "$script_dir" || return "$?"
 
     if [[ "${WLUA_DRY_RUN}" == "1" ]]; then
         wlua_note "==> Dry-run: preflight passed for PID ${pid}."
         wlua_note "    libwlua.so: ${WLUA_RESOLVED_SO}"
         wlua_note "    hookso:     ${WLUA_RESOLVED_HOOKSO}"
+        wlua_note "    log:        $(wlua_default_log_path)"
         wlua_note "    No injection was attempted."
         wlua_print_abi_warning
         return 0

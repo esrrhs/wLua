@@ -103,6 +103,7 @@ wLua 在可读取时**只读** `kernel.yama.ptrace_scope`，**从不写入**。
 
 ```bash
 bash tests/preflight_test.sh
+./build.sh && ./build/wlua_metrics_test
 ```
 
 测试使用伪造的 `/proc` 树、伪造的 ELF 文件，以及 mock 的 `gdb` / `hookso`。同时会对脚本执行 `bash -n`。
@@ -118,3 +119,37 @@ bash tests/preflight_test.sh
 - `WLUA_SELF_PID`、`WLUA_SELF_EUID`、`WLUA_SELF_STATUS` — 假装当前身份
 - `WLUA_UNAME` — 替代 `uname` 的命令
 - `WLUA_HIDE_CMDS` — 逗号分隔、视为缺失的命令名
+
+## 监控配置与卸载
+
+附加成功后，`start.sh` 会通过 `hookso call` 把下列配置写入目标进程中的 `libwlua.so`（默认与旧版行为一致）：
+
+- `--interval`、`--log`、`--json`
+- `--map-check`、`--map-check-min`、`--map-check-scale`
+- `--getset`、`--gc`、`--string`
+
+默认日志路径是绝对路径 `$PWD/wlua_result.log`，避免写到目标进程意外的 CWD。相对 `--log` 会在启动端先解析成绝对路径再传入。
+
+### 指标如何采集
+
+`hookso replacep` 把目标进程的 `luaH_*` / `luaC_*` / `luaS_*` 入口重定向到 `libwlua.so` 中的 `new_*` 包装函数；包装函数再调用编进该库的、带 `[wLua]` 埋点的同名实现。因此计数与 `check_hash_table` 是在目标 Lua 对象上、由本库代码路径执行的。
+
+限制：
+
+- VM 快速路径（如 `luaH_getint` / `luaH_setint` / `luaH_getshortstr`）**没有**被 hook，主要走这些路径的工作负载会低估 get/set。
+- Lua 5.3 版本字符串仍然不能证明结构布局 ABI 安全。
+
+### 卸载
+
+```bash
+./start.sh --unload <PID>
+```
+
+卸载会读取 `/tmp/wlua_attach_<PID>.state`（或 `--state-dir`），调用 `wlua_prepare_unload`（刷盘并关闭计数/日志），用 `hookso setfuncp` 恢复每次 `replacep` 的补丁，再按记录的 dlopen 引用次数执行 `dlclose`。
+
+下列情况无法完全证明或可能不完整（已写明，不会强行绕过）：
+
+- 仍有其他线程位于被 hook 的栈帧中
+- 缺少或不属于本次附加的 state 文件（没有恢复令牌）
+- 外部仍持有引用时 `dlclose` 不会真正卸掉映射
+- hookso 为远跳分配的 trampoline 页面可能残留

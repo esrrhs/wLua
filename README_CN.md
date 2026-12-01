@@ -47,8 +47,16 @@ cp build/libwlua.so ./
 3. 运行 `start.sh` 并传入目标进程 PID：
 ```bash
 ./start.sh <PID>
+# 可选监控参数（默认与旧版一致）：
+./start.sh --interval 30 --json --log /tmp/wlua.jsonl --getset 1 --gc 1 --string 1 <PID>
 ```
-4. 在当前目录下查看输出的统计与告警日志 `wlua_result.log`。
+4. 查看统计与告警日志（默认写到绝对路径 `$PWD/wlua_result.log`）。
+5. 结束后恢复 hook 并卸载：
+```bash
+./start.sh --unload <PID>
+```
+
+配置项、JSON 行格式、卸载限制，以及 get/set 在 VM 快速路径上会低估的说明，见 [docs/COMPATIBILITY_CN.md](docs/COMPATIBILITY_CN.md)。
 
 
 ## 兼容性检查与启动诊断
@@ -66,6 +74,7 @@ cp build/libwlua.so ./
 Shell 回归测试（不编译、不真正 `gdb -p`、不真正注入）：
 ```bash
 bash tests/preflight_test.sh
+./build.sh && ./build/wlua_metrics_test
 ```
 
 ## 示例

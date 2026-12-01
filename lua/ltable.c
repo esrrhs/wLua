@@ -365,10 +365,10 @@ void luaH_resize (lua_State *L, Table *t, unsigned int nasize,
   if (oldhsize > 0)  /* not the dummy node? */
     luaM_freearray(L, nold, cast(size_t, oldhsize)); /* free old hash */
 
-    // [wLua]
-    if (g_config_map_check != 0) {
-        check_hash_table(L, t);
-    }
+  /* [wLua] Run after rehash completes (not under oldhsize guard). */
+  if (g_config_map_check != 0) {
+    check_hash_table(L, t);
+  }
 }
 
 

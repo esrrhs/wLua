@@ -47,8 +47,16 @@ The compiled shared library `libwlua.so` will be created in the project root dir
 3. Attach `wLua` using `start.sh` with the target process PID:
 ```bash
 ./start.sh <PID>
+# optional monitoring controls (defaults match earlier releases):
+./start.sh --interval 30 --json --log /tmp/wlua.jsonl --getset 1 --gc 1 --string 1 <PID>
 ```
-4. Check the real-time statistics and collision alerts in `wlua_result.log`.
+4. Check the real-time statistics and collision alerts in the log (default: absolute `$PWD/wlua_result.log`).
+5. When finished, restore hooks and unload:
+```bash
+./start.sh --unload <PID>
+```
+
+See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for config flags, JSON lines, unload limits, and the get/set under-count caveat (VM fast paths are not hooked).
 
 
 ## Compatibility and startup diagnostics
@@ -66,6 +74,7 @@ Full details, exit codes, and unproven limits: [docs/COMPATIBILITY.md](docs/COMP
 Shell regression tests (no compiler, no real `gdb -p`, no real injection):
 ```bash
 bash tests/preflight_test.sh
+./build.sh && ./build/wlua_metrics_test
 ```
 
 ## Examples

@@ -28,6 +28,11 @@ jobs:
         test -f libwlua.so
         echo "libwlua.so generated successfully"
 
+    - name: Run metrics tests
+      run: |
+        cmake --build build --target wlua_metrics_test -j
+        ./build/wlua_metrics_test
+
   preflight-test:
     runs-on: ubuntu-latest
     steps:

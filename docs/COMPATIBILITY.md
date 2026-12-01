@@ -103,6 +103,7 @@ From the project root (no compiler, no `build.sh`, no real `gdb -p`, no real inj
 
 ```bash
 bash tests/preflight_test.sh
+./build.sh && ./build/wlua_metrics_test
 ```
 
 The tests use a fake `/proc` tree, fake ELF files, and mock `gdb` / `hookso` binaries. `bash -n` is also run on the shell scripts.
@@ -118,3 +119,37 @@ These are optional. Normal use does not need them.
 - `WLUA_SELF_PID`, `WLUA_SELF_EUID`, `WLUA_SELF_STATUS` — pretend identity
 - `WLUA_UNAME` — command used instead of `uname`
 - `WLUA_HIDE_CMDS` — comma-separated command names treated as missing
+
+## Monitoring configuration and unload
+
+`start.sh` can pass these settings into the injected library via `hookso call` after attach (defaults match earlier releases):
+
+- `--interval`, `--log`, `--json`
+- `--map-check`, `--map-check-min`, `--map-check-scale`
+- `--getset`, `--gc`, `--string`
+
+The default log path is an absolute `$PWD/wlua_result.log` so the target process CWD is not used. Relative `--log` values are resolved on the starter host before being sent into the target.
+
+### How metrics are collected
+
+`hookso replacep` redirects the target's `luaH_*` / `luaC_*` / `luaS_*` entry points to `new_*` wrappers in `libwlua.so`. Those wrappers call the **instrumented** copies of the same functions compiled into `libwlua.so` (see `[wLua]` markers in `lua/*.c`). Counters and `check_hash_table` therefore run on the target's Lua objects using this library's code paths.
+
+Limits:
+
+- VM fast paths such as `luaH_getint` / `luaH_setint` / `luaH_getshortstr` are **not** hooked, so get/set totals under-count workloads that stay on those paths.
+- A Lua 5.3 version string is still not ABI proof for structure layouts.
+
+### Unload
+
+```bash
+./start.sh --unload <PID>
+```
+
+Unload reads `/tmp/wlua_attach_<PID>.state` (or `--state-dir`), calls `wlua_prepare_unload` (flush + disable counters/logging), restores each `replacep` patch with `hookso setfuncp`, then `dlclose`s once per recorded dlopen refcount.
+
+Unproven / incomplete cases (documented, not auto-forced):
+
+- Another thread still executing inside a hooked frame
+- Missing or foreign state file (no restore tokens)
+- `dlclose` leaving the mapping if foreign code still holds a ref
+- Trampoline pages allocated by hookso for far jumps may remain
